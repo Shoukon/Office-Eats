@@ -1384,7 +1384,7 @@ for parent in ast.walk(tree):
         tree=ast.parse(SOURCE.read_text(encoding='utf-8-sig'))
         version=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
             and any(isinstance(t,ast.Name) and t.id=='VERSION' for t in n.targets))
-        self.assertEqual(version,'v3.9.0')
+        self.assertEqual(version,'v3.10.0')
         app=self.app(); self.open(app)
         confirm=next(b for b in app.button if b.label=='確認刪除')
         self.assertEqual(confirm.proto.type,'primary')
@@ -1486,7 +1486,7 @@ class EntryFragmentAcceptance(IsolatedTest):
         timed={n.name:ast.literal_eval(n.decorator_list[0].keywords[0].value)
             for n in functions.values() if n.decorator_list and isinstance(n.decorator_list[0],ast.Call)
             and any(k.arg=='run_every' for k in n.decorator_list[0].keywords)}
-        self.assertEqual(timed,{'render_stats_section':'10s','render_payment_section':'10s'})
+        self.assertEqual(timed,{'render_stats_section':'10s','render_payment_section':'10s','render_spin_banner':'10s'})
         self.assertFalse(functions['render_my_orders'].decorator_list)
 
     def test_repeated_refresh_reads_preserve_data_status_and_remote_calls(self):

@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import json
 from cryptography.fernet import Fernet, InvalidToken
 import base64
@@ -10,6 +11,7 @@ import pandas as pd
 import sqlite3
 import time
 import os
+import secrets
 import html
 from pathlib import Path
 from datetime import datetime
@@ -34,8 +36,8 @@ ORDER_COLUMNS = [
 # ==========================================
 # 1. 頁面設定與 CSS (純淨無框線排版核心)
 # ==========================================
-VERSION = "v3.9.0"
-st.set_page_config(page_title=f"點餐哦各位～ {VERSION}", page_icon="🍱", layout="wide", initial_sidebar_state="collapsed")
+VERSION = "v3.10.0"
+st.set_page_config(page_title=f"點餐哦各位～ {VERSION}", page_icon="🍱", layout="wide", initial_sidebar_state="auto")
 
 custom_css = """
 <style>
@@ -77,6 +79,29 @@ custom_css = """
         -webkit-font-feature-settings: "liga";
         -webkit-font-smoothing: antialiased;
         font-feature-settings: "liga";
+    }
+
+    /* 側邊欄按鈕文字一律置中（含 emoji 開頭的按鈕，例如「🔑 管理員登入」） */
+    [data-testid="stSidebar"] button {
+        display: flex !important; align-items: center !important;
+        justify-content: center !important; text-align: center !important;
+    }
+    [data-testid="stSidebar"] button > div,
+    [data-testid="stSidebar"] button [data-testid="stMarkdownContainer"] {
+        width: 100% !important; display: flex !important;
+        justify-content: center !important; text-align: center !important;
+    }
+    [data-testid="stSidebar"] button p {
+        width: 100% !important; text-align: center !important; margin: 0 !important;
+    }
+
+    /* 側邊欄收合區塊（管理員登入／功能）的標題列也置中 */
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary {
+        justify-content: center !important; text-align: center !important;
+    }
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary [data-testid="stMarkdownContainer"],
+    [data-testid="stSidebar"] [data-testid="stExpander"] summary p {
+        width: 100% !important; text-align: center !important;
     }
 
     #MainMenu {visibility: hidden;}
@@ -677,6 +702,242 @@ def set_shop_name(cat,name):
 
 
 
+ROULETTE_MIN, ROULETTE_MAX, ROULETTE_NAME_MAX = 2, 50, 20
+
+
+def add_roulette_options(text):
+    """Add slot-machine shops (one per line) in ONE guarded transaction; anyone may call it.
+
+    Returns (added_names, error). Names already listed are skipped; any error
+    adds nothing. Works on the stored list at commit time, so two people adding at once
+    both keep their entries (nothing is replaced wholesale).
+    """
+    names = []
+    for line in str(text).splitlines():
+        value = line.strip()
+        if value and value not in names:
+            names.append(value)
+    if not names:
+        return [], "請輸入要新增的選項。"
+    too_long = [v for v in names if len(v) > ROULETTE_NAME_MAX]
+    if too_long:
+        return [], f"每個選項最多 {ROULETTE_NAME_MAX} 個字：{too_long[0]}"
+    conn = None
+    try:
+        conn = db_connect(write=True)
+        rows = conn.execute("SELECT option_value,sort_order FROM order_options "
+                            "WHERE category='roulette' ORDER BY sort_order,id").fetchall()
+        current = [r[0] for r in rows]
+        fresh = [v for v in names if v not in current]
+        if not fresh:
+            conn.rollback()
+            return [], "這些店家已經在名單裡了。"
+        if len(current) + len(fresh) > ROULETTE_MAX:
+            conn.rollback()
+            return [], f"拉霸名單最多 {ROULETTE_MAX} 家（目前已有 {len(current)} 個）。"
+        order = max([r[1] for r in rows], default=-1) + 1
+        for offset, value in enumerate(fresh):
+            conn.execute("INSERT INTO order_options(category,option_value,sort_order,is_default) "
+                         "VALUES('roulette',?,?,0)", (value, order + offset))
+        conn.commit()
+        return fresh, ""
+    except Exception as e:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return [], f"⚠️ 新增失敗：{e}"
+    finally:
+        if conn is not None: conn.close()
+
+
+def remove_roulette_option(name):
+    """Remove one shop. Returns (removed, error)."""
+    conn = None
+    try:
+        conn = db_connect(write=True)
+        cur = conn.execute("DELETE FROM order_options WHERE category='roulette' AND option_value=?",
+                           (str(name),))
+        removed = cur.rowcount > 0
+        conn.commit()
+        return removed, "" if removed else "這家店已經不在名單裡了。"
+    except Exception as e:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return False, f"⚠️ 移除失敗：{e}"
+    finally:
+        if conn is not None: conn.close()
+
+
+def spin_date_key():
+    return taiwan_now().strftime("%Y-%m-%d")
+
+
+def get_today_spin():
+    """Latest slot result of today's date (Taiwan time), or None."""
+    df = get_db("SELECT id,options,winner_index,winner,spun_by,spun_at FROM lunch_spin "
+                "WHERE spin_date=? ORDER BY id DESC LIMIT 1", (spin_date_key(),))
+    if df.attrs.get("db_error", False) or df.empty:
+        return None
+    row = df.iloc[0]
+    try:
+        options = [str(o) for o in json.loads(row["options"])]
+        index = int(row["winner_index"])
+    except (ValueError, TypeError):
+        return None
+    if not 0 <= index < len(options):
+        return None
+    return {"id": int(row["id"]), "options": options, "winner_index": index,
+            "winner": str(row["winner"]), "spun_by": str(row["spun_by"]),
+            "spun_at": str(row["spun_at"])}
+
+
+def record_spin(options, spun_by, expected_prev_id):
+    """Choose the winner on the server and store it. First writer wins.
+
+    expected_prev_id is the id of today's result the caller was looking at (None when
+    none existed). If somebody else stored a newer one in the meantime nothing is
+    written and ("conflict", None) comes back, so two people pressing at the same time
+    never produce two different "today" results.
+    Returns ("ok", spin) | ("conflict", None) | ("invalid", None) | ("nologin", None) | ("error", message).
+    """
+    options = [str(o).strip() for o in options if str(o).strip()]
+    if len(options) < ROULETTE_MIN or len(set(options)) != len(options):
+        return "invalid", None
+    conn = None
+    try:
+        conn = db_connect(write=True)
+        latest = conn.execute("SELECT MAX(id) FROM lunch_spin WHERE spin_date=?",
+                              (spin_date_key(),)).fetchone()[0]
+        if latest != expected_prev_id:
+            return "conflict", None
+        who = str(spun_by or "").strip()
+        if not who:
+            return "nologin", None
+        index = secrets.randbelow(len(options))
+        stamp = taiwan_now_str()
+        cur = conn.execute(
+            "INSERT INTO lunch_spin(spin_date,options,winner_index,winner,spun_by,spun_at) VALUES(?,?,?,?,?,?)",
+            (spin_date_key(), json.dumps(options, ensure_ascii=False), index, options[index], who, stamp))
+        new_id = cur.lastrowid
+        conn.execute("DELETE FROM lunch_spin WHERE id NOT IN (SELECT id FROM lunch_spin ORDER BY id DESC LIMIT 200)")
+        conn.commit()
+        return "ok", {"id": new_id, "options": options, "winner_index": index,
+                      "winner": options[index], "spun_by": who, "spun_at": stamp}
+    except Exception as e:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return "error", f"⚠️ 拉霸結果儲存失敗：{e}"
+    finally:
+        if conn is not None: conn.close()
+
+
+def adopt_spin_as_main(winner):
+    """Write the slot result into today's main shop (drink shop untouched).
+
+    Returns (ok, warning): warning is non-empty when the local write worked but the
+    GitHub backup could not be confirmed.
+    """
+    shops = get_current_shop_names()
+    ok, message = save_shop_names(winner, shops["drink"])
+    if not ok:
+        return False, message
+    return True, ("" if save_and_sync() else "已設為今日主餐，但 GitHub 備份未確認成功，請檢查同步狀態。")
+
+
+def roulette_html(options, winner_index):
+    """Self-contained slot-machine page. Options are admin text, so they go in
+    as JSON with <, > and & escaped; nothing is concatenated into markup or script."""
+    options = [str(o) for o in options]
+    payload = json.dumps({"options": options, "winner": int(winner_index)}, ensure_ascii=False)
+    payload = payload.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    slot = """
+<style>
+*{box-sizing:border-box}
+body{margin:0}
+.m{position:relative;width:340px;max-width:100%;margin:6px auto 0;padding:14px 16px 16px;border-radius:24px;text-align:center;
+font-family:'Microsoft JhengHei','Segoe UI',sans-serif;
+background:linear-gradient(160deg,#E24B4A 0%,#B3282A 45%,#8E1C20 100%);
+border:3px solid #FAC775;
+box-shadow:0 0 0 4px #791F1F,0 10px 24px rgba(60,10,10,.45),inset 0 2px 0 rgba(255,255,255,.35),inset 0 -6px 14px rgba(0,0,0,.25);overflow:hidden}
+.m:before{content:"";position:absolute;left:-30%;top:-40%;width:160%;height:60%;background:radial-gradient(ellipse at center,rgba(255,255,255,.28),rgba(255,255,255,0) 70%);pointer-events:none}
+.top{position:relative;display:inline-block;padding:4px 22px;border-radius:999px;background:linear-gradient(#FFE29A,#F0A92A);color:#6B2A07;font-size:19px;font-weight:800;letter-spacing:3px;box-shadow:0 3px 0 #A5660F,0 6px 10px rgba(0,0,0,.3);text-shadow:0 1px 0 rgba(255,255,255,.6)}
+.ls{display:flex;justify-content:space-between;margin:12px 6px 12px}
+.ls i{width:11px;height:11px;border-radius:50%;display:block;background:radial-gradient(circle at 35% 30%,#fff,#FFD66B 45%,#D38A12);box-shadow:0 0 6px 2px rgba(255,214,107,.7);opacity:.55}
+.ls i:nth-child(odd){animation:ch 1.2s steps(1) infinite}
+.ls i:nth-child(even){animation:ch 1.2s steps(1) infinite .6s}
+.sp .ls i:nth-child(odd){animation-duration:.3s}.sp .ls i:nth-child(even){animation-duration:.3s;animation-delay:.15s}
+@keyframes ch{0%{opacity:1}50%{opacity:.25}100%{opacity:1}}
+.bd{display:flex;align-items:center;gap:8px;padding:10px;border-radius:16px;background:linear-gradient(#5A1416,#3A0B0D);box-shadow:inset 0 3px 8px rgba(0,0,0,.6)}
+.win{flex:1;height:168px;overflow:hidden;position:relative;border-radius:10px;border:3px solid #E8E1CF;
+background:linear-gradient(90deg,#D9D6CC 0,#FFFDF6 14%,#FFFDF6 86%,#D9D6CC 100%);box-shadow:inset 0 0 14px rgba(0,0,0,.45)}
+.strip{position:absolute;left:0;right:0;top:0;will-change:transform}
+.it{height:56px;line-height:56px;font-size:23px;font-weight:700;color:#3B2A1E;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 12px}
+.fa,.fb{position:absolute;left:0;right:0;height:56px;pointer-events:none}
+.fa{top:0;background:linear-gradient(rgba(60,35,20,.55),rgba(255,253,246,0))}
+.fb{bottom:0;background:linear-gradient(rgba(255,253,246,0),rgba(60,35,20,.55))}
+.ln{position:absolute;left:0;right:0;top:56px;height:56px;border-top:2px solid #E24B4A;border-bottom:2px solid #E24B4A;background:rgba(250,199,117,.18);pointer-events:none}
+.ln:before,.ln:after{content:"";position:absolute;top:50%;margin-top:-7px;border:7px solid transparent}
+.ln:before{left:0;border-left-color:#E24B4A}.ln:after{right:0;border-right-color:#E24B4A}
+.done .ln{animation:gl .6s 4 alternate}
+@keyframes gl{from{background:rgba(250,199,117,.18)}to{background:rgba(255,214,107,.8)}}
+.lv{position:relative;width:40px;height:156px;cursor:pointer;flex:none}
+.base{position:absolute;left:4px;bottom:6px;width:32px;height:30px;border-radius:8px 8px 14px 14px;background:linear-gradient(#EDEAE0,#8D8A80);box-shadow:0 3px 0 #5F5C54}
+.stk{position:absolute;left:16px;bottom:30px;width:8px;height:96px;background:linear-gradient(90deg,#8D8A80,#F4F2EA 50%,#8D8A80);border-radius:4px;transform-origin:bottom;transition:transform .3s}
+.bl{position:absolute;left:6px;top:4px;width:28px;height:28px;border-radius:50%;background:radial-gradient(circle at 32% 28%,#FFB1AE,#E24B4A 45%,#8E1C20);border:2px solid #6E1417;transition:top .3s;box-shadow:0 3px 6px rgba(0,0,0,.45)}
+.pull .bl{top:84px}.pull .stk{transform:scaleY(.4)}
+.lv:hover .bl{filter:brightness(1.12)}
+.rs{position:relative;margin:14px auto 0;padding:9px 12px;max-width:300px;min-height:42px;border-radius:12px;font-size:18px;font-weight:800;color:#5A2A06;
+background:linear-gradient(#FFF1CC,#F8D488);border:2px solid #E8B24A;box-shadow:inset 0 2px 0 rgba(255,255,255,.7),0 3px 0 #A5660F}
+.rs.hint{color:#9C6A22;font-weight:600;font-size:15px}
+.bt{margin-top:12px;padding:7px 18px;border:2px solid #FAC775;border-radius:999px;background:rgba(0,0,0,.18);color:#FFE29A;cursor:pointer;font-size:14px;font-weight:700}
+.bt:hover{background:rgba(0,0,0,.32)}
+.cf{position:absolute;top:-12px;width:8px;height:12px;border-radius:2px;opacity:0;pointer-events:none;animation:fall 1.8s ease-in forwards}
+@keyframes fall{0%{opacity:1;transform:translateY(0) rotate(0)}100%{opacity:0;transform:translateY(420px) rotate(540deg)}}
+</style>
+<div class="m" id="m">
+<div class="top">選擇困難救星</div>
+<div class="ls"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<div class="bd">
+<div class="win"><div class="strip" id="st"></div><div class="fa"></div><div class="fb"></div><div class="ln"></div></div>
+<div class="lv" id="lv" title="拉"><div class="stk"></div><div class="bl"></div><div class="base"></div></div>
+</div>
+<div class="rs hint" id="r">拉霸中…</div>
+<button class="bt" id="b">再拉一次</button>
+</div>
+<script>
+const P=__PAYLOAD__;
+const L=P.options,n=L.length,H=56,cycles=Math.max(3,Math.ceil(48/n));
+const m=document.getElementById('m'),st=document.getElementById('st'),res=document.getElementById('r'),btn=document.getElementById('b'),lv=document.getElementById('lv');
+for(let i=0;i<(cycles+1)*n;i++){const d=document.createElement('div');d.className='it';d.textContent=L[i%n];st.appendChild(d);}
+function setY(idx,tr){st.style.transition=tr||'none';st.style.transform='translateY('+(-(idx*H-H))+'px)';}
+function confetti(){
+  const cols=['#FAC775','#E24B4A','#9FE1CB','#B5D4F4','#F4C0D1','#fff'];
+  for(let i=0;i<26;i++){const c=document.createElement('span');c.className='cf';
+    c.style.left=(Math.random()*96+2)+'%';c.style.background=cols[i%cols.length];
+    c.style.animationDelay=(Math.random()*0.5)+'s';m.appendChild(c);setTimeout(function(){c.remove();},2600);}
+}
+let busy=false;setY(0);
+function finish(){
+  if(!busy)return;busy=false;m.classList.remove('sp');m.classList.add('done');
+  btn.style.visibility='visible';res.classList.remove('hint');res.textContent='今天吃：'+L[P.winner];confetti();
+}
+function play(){
+  if(busy)return;busy=true;
+  m.classList.remove('done');m.classList.add('sp');btn.style.visibility='hidden';
+  res.classList.add('hint');res.textContent='拉霸中…';
+  lv.classList.add('pull');setTimeout(function(){lv.classList.remove('pull');},350);
+  setY(0);void st.offsetHeight;
+  setY(cycles*n+P.winner,'transform 4.2s cubic-bezier(.18,.82,.22,1.05)');
+  setTimeout(finish,4400);
+}
+btn.addEventListener('click',play);lv.addEventListener('click',play);
+setTimeout(play,350);
+</script>"""
+    return slot.replace("__PAYLOAD__", payload)
+
+
 def get_db_size():
     try:
         return DB_PATH.stat().st_size if DB_PATH.exists() else 0
@@ -766,6 +1027,11 @@ def _init_schema(conn):
     cols_opt={r[1] for r in cur.execute("PRAGMA table_info(order_options)")}
     if "is_default" not in cols_opt:
         cur.execute("ALTER TABLE order_options ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
+    # 今日拉霸結果：只存在本機、不進 GitHub 備份（一天就失效的暫時資料）。
+    # BackupGuard 只比對 TABLES 內的四張業務表，因此這張表不會影響備份比對。
+    cur.execute("""CREATE TABLE IF NOT EXISTS lunch_spin(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,spin_date TEXT NOT NULL,options TEXT NOT NULL,
+        winner_index INTEGER NOT NULL,winner TEXT NOT NULL,spun_by TEXT NOT NULL,spun_at TEXT NOT NULL)""")
     return is_new_db
 
 
@@ -1120,8 +1386,195 @@ def clear_orders_dialog(order_token):
             st.rerun()
 
 
+# ==========================================
+# 選擇困難救星（只決定主餐；飲料不在範圍內）
+# ==========================================
+def _roulette_dismissed():
+    # 提供 callback 之後，關閉對話框會重新整理頁面，側邊欄的結果才會更新。
+    pass
+
+
+def show_roulette(options, winner_index):
+    """Play the animation. Which option wins was decided on the server; this only draws it."""
+    try:
+        components.html(roulette_html(options, winner_index), height=470)
+    except Exception:
+        st.info(f"今天吃：**{options[winner_index]}**")
+
+
+def render_adopt_button(winner, key):
+    shops = get_current_shop_names()
+    if shops["main"] == winner:
+        st.caption("✓ 今日主餐已經是這一家")
+        return
+    if st.button("✅ 設為今日主餐", key=key, type="primary", use_container_width=True):
+        ok, warning = adopt_spin_as_main(winner)
+        if not ok:
+            st.error(warning)
+        else:
+            if warning:
+                st.toast(f"⚠️ {warning}")
+            st.toast(f"✅ 今日主餐：{winner}")
+            st.rerun()
+
+
+@st.dialog("🎰 選擇困難救星", on_dismiss=_roulette_dismissed)
+def roulette_dialog(prev_id, options, who):
+    mine = st.session_state.get("_roulette_spin")
+    holder = st.empty()
+    if mine is None:
+        with holder.container():
+            current = get_today_spin() if prev_id is not None else None
+            if current:
+                st.warning(f"{current['spun_by']} 已經決定今天吃「{current['winner']}」，要重新拉嗎？")
+            else:
+                st.caption("由系統隨機決定，所有人看到的結果都一樣。")
+            go = st.button("🎰 拉！" if prev_id is None else "🔁 確定重新拉", key="roulette_go",
+                           type="primary", use_container_width=True)
+        if go:
+            status, spin = record_spin(options, who, prev_id)
+            if status == "ok":
+                mine = spin
+                st.session_state["_roulette_conflict"] = False
+            elif status == "conflict":
+                mine = get_today_spin()
+                st.session_state["_roulette_conflict"] = True
+            elif status == "nologin":
+                st.error("請先選擇使用者再拉霸。")
+            elif status == "invalid":
+                st.error("拉霸名單不足，請先到「設定拉霸名單」新增。")
+            else:
+                st.error(spin)
+            if mine:
+                st.session_state["_roulette_spin"] = mine
+                holder.empty()
+    if mine:
+        if st.session_state.get("_roulette_conflict"):
+            st.info("剛剛已經有人拉過了，以下是目前的結果。")
+        show_roulette(mine["options"], mine["winner_index"])
+        render_adopt_button(mine["winner"], "roulette_adopt")
+        if st.button("完成", key="roulette_done", use_container_width=True):
+            st.rerun()
+
+
+@st.dialog("🎰 拉霸回放")
+def spin_replay_dialog(spin):
+    st.caption(f"{spin['spun_by']} 於 {spin['spun_at'][11:16]} 拉出")
+    show_roulette(spin["options"], spin["winner_index"])
+    render_adopt_button(spin["winner"], "replay_adopt")
+
+
+@st.dialog("⚙️ 拉霸名單設定", on_dismiss=_roulette_dismissed)
+def manage_roulette_dialog():
+    # 任何人都可以新增或移除；選項不直接顯示在主畫面，只在這個視窗裡看得到。
+    options = get_options("roulette")
+    st.caption(f"目前 {len(options)} 家（最多 {ROULETTE_MAX} 家）。名單會自動備份到 GitHub，重開機不會消失。")
+    add_key = f"roulette_add_text_{st.session_state.get('roulette_add_n', 0)}"
+    text = st.text_area("新增店家（一行一家，可一次貼多家）", key=add_key, height=110,
+                        placeholder="例如：\n滷肉飯\n牛肉麵")
+    if st.button("＋ 新增", key="roulette_add_btn", type="primary", use_container_width=True):
+        added, error = add_roulette_options(text)
+        if error:
+            st.error(error)
+        else:
+            st.session_state["roulette_add_n"] = st.session_state.get("roulette_add_n", 0) + 1
+            show_save_feedback("拉霸名單已更新", save_and_sync())
+            st.toast(f"✅ 已新增 {len(added)} 家")
+            st.session_state["reopen_roulette"] = True
+            st.rerun()
+    if options:
+        st.markdown("**目前的名單**")
+        with st.container(height=min(70 + 44 * len(options), 330)):
+            for index, name in enumerate(options):
+                c_name, c_del = st.columns([5, 1], vertical_alignment="center")
+                c_name.write(name)
+                if c_del.button("🗑️", key=f"roulette_del_{index}", help=f"移除「{name}」",
+                                use_container_width=True):
+                    removed, error = remove_roulette_option(name)
+                    if error:
+                        st.error(error)
+                    else:
+                        show_save_feedback("拉霸名單已更新", save_and_sync())
+                        st.toast(f"🗑️ 已移除：{name}")
+                    st.session_state["reopen_roulette"] = True
+                    st.rerun()
+    if options:
+        with st.expander("📋 複製名單（自己存一份備用）"):
+            st.code("\n".join(options), language=None)
+            st.caption("右上角可一鍵複製；之後貼回上面的輸入框就能整批還原。")
+    if st.button("✖️ 完成／關閉", key="close_roulette_settings", use_container_width=True):
+        st.session_state["reopen_roulette"] = False
+        st.rerun()
+
+
+def render_roulette_sidebar():
+    st.markdown("#### 🎰 選擇困難救星")
+    try:
+        options = get_options("roulette")
+    except Exception:
+        options = []
+        st.caption("拉霸名單讀取失敗，請重新整理。")
+    spin = get_today_spin()
+    who = st.session_state.get("user_name") or ""
+    if spin:
+        st.success(f"今天就吃：**{spin['winner']}**")
+        st.caption(f"{spin['spun_by']} 於 {spin['spun_at'][11:16]} 拉出")
+        if st.button("👀 重看拉霸過程", key="roulette_replay", use_container_width=True):
+            spin_replay_dialog(spin)
+    if len(options) >= ROULETTE_MIN:
+        if who and st.button("🔁 重新拉霸" if spin else "🎰 開始拉霸", key="roulette_open",
+                       type="secondary" if spin else "primary", use_container_width=True):
+            st.session_state.pop("_roulette_spin", None)
+            roulette_dialog(spin["id"] if spin else None, options, who)
+    elif not spin:
+        st.caption("還沒有拉霸名單，按下面的「設定拉霸名單」新增。")
+    if st.button("⚙️ 設定拉霸名單", key="roulette_settings", use_container_width=True):
+        manage_roulette_dialog()
+    elif st.session_state.pop("reopen_roulette", False):
+        manage_roulette_dialog()
+
+
+@st.fragment(run_every="10s")
+def render_spin_banner():
+    """One compact line on the main page once somebody has spun today; nothing before that."""
+    spin = get_today_spin()
+    if not spin:
+        st.session_state["seen_spin_id"] = 0
+        return
+    seen = st.session_state.get("seen_spin_id")
+    mine = st.session_state.get("_roulette_spin")
+    if seen is not None and seen != spin["id"] and not (mine and mine.get("id") == spin["id"]):
+        st.toast(f"🎰 {spin['spun_by']} 決定了今天吃：{spin['winner']}")
+    st.session_state["seen_spin_id"] = spin["id"]
+    with st.container(border=True):
+        st.markdown(f"🎰 今天就吃：**{html.escape(spin['winner'])}**　"
+                    f"<span style='color:var(--text-color);opacity:.6;font-size:.85rem'>"
+                    f"{html.escape(spin['spun_by'])} {spin['spun_at'][11:16]} 拉出</span>",
+                    unsafe_allow_html=True)
+        c_replay, c_adopt = st.columns(2)
+        with c_replay:
+            if st.button("👀 重看拉霸過程", key="banner_replay", use_container_width=True):
+                st.session_state["_open_spin_replay"] = True
+                st.rerun()
+        with c_adopt:
+            if get_current_shop_names()["main"] == spin["winner"]:
+                st.caption("✓ 今日主餐已設定")
+            elif st.button("✅ 設為今日主餐", key="banner_adopt", use_container_width=True):
+                ok, warning = adopt_spin_as_main(spin["winner"])
+                if not ok:
+                    st.error(warning)
+                else:
+                    if warning:
+                        st.toast(f"⚠️ {warning}")
+                    st.toast(f"✅ 今日主餐：{spin['winner']}")
+                    st.rerun()
+
+
 with st.sidebar:
-    # 側邊欄只放管理員功能，預設收起；管理員區塊本身也預設收起，登入後自動展開。
+    # 側邊欄：上面是拉霸，管理員功能放最下面（收合區塊，登入後自動展開）。
+    # 電腦預設展開、手機預設收起（initial_sidebar_state="auto"）。
+    render_roulette_sidebar()
+    st.divider()
     # 登入前後使用不同標題，確保 expanded 設定在狀態切換時一定生效。
     _admin_in = bool(st.session_state.admin_logged_in)
     with st.expander("🔐 管理員功能" if _admin_in else "🔐 管理員登入", expanded=_admin_in):
@@ -1648,6 +2101,12 @@ st.title("🍱 點餐哦各位～")
 backup_notice=backup_guard.status()
 if backup_notice["kind"]!="success":
     st.warning(f"☁️ {backup_notice['message']}")
+render_spin_banner()
+if st.session_state.pop("_open_spin_replay", False):
+    _replay_spin = get_today_spin()
+    if _replay_spin:
+        spin_replay_dialog(_replay_spin)
+
 tab1, tab2, tab3 = st.tabs(["📝 開始點餐", "📊 餐點統計", "💰 收款管理"])
 
 @st.dialog("👤 請選擇您的姓名")

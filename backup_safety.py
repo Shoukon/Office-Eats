@@ -19,7 +19,7 @@ from pathlib import Path
 
 
 TABLES = ("orders", "order_members", "order_options", "config_shop")
-OPTION_CATEGORIES = {"main_size", "spicy", "drink_size", "ice", "sugar", "tags", "drink_tags"}
+OPTION_CATEGORIES = {"main_size", "spicy", "drink_size", "ice", "sugar", "tags", "drink_tags", "roulette"}
 ORDER_FIELDS = ("id", "name", "category", "item_name", "price", "custom", "quantity", "order_time", "is_paid", "unit_price")
 
 
