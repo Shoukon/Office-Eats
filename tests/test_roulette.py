@@ -164,9 +164,10 @@ class RouletteOptionEditTests(IsolatedTest):
     def setUp(self):
         super().setUp()
         self.ready()
-        env = load_app_functions(["add_roulette_options", "remove_roulette_option"],
+        env = load_app_functions(["add_roulette_options", "remove_roulette_option", "rename_roulette_option"],
                                  db_connect=self.guard.connect, ROULETTE_MAX=50, ROULETTE_NAME_MAX=20)
         self.add, self.remove = env["add_roulette_options"], env["remove_roulette_option"]
+        self.rename = env["rename_roulette_option"]
 
     def stored(self):
         return [o["value"] for o in self.snapshot()["options"].get("roulette", [])]
@@ -212,12 +213,34 @@ class RouletteOptionEditTests(IsolatedTest):
         self.assertFalse(removed)
         self.assertIn("已經不在", error)
 
+    def test_rename_keeps_the_position_and_is_part_of_the_backup(self):
+        self.add("甲\n乙\n丙")
+        self.assertEqual(self.rename("乙", "乙乙"), (True, ""))
+        self.assertEqual(self.stored(), ["甲", "乙乙", "丙"])
+        self.assertEqual(validate_backup(self.snapshot())["options"]["roulette"][1]["value"], "乙乙")
+
+    def test_rename_rejects_bad_names_without_changing_anything(self):
+        self.add("甲\n乙")
+        self.assertIn("請輸入", self.rename("甲", "  ")[1])
+        self.assertIn("最多 20", self.rename("甲", "長" * 21)[1])
+        self.assertIn("沒有變更", self.rename("甲", "甲")[1])
+        self.assertIn("已經有這家店", self.rename("甲", "乙")[1])
+        self.assertIn("已經不在", self.rename("不存在", "新")[1])
+        self.assertEqual(self.stored(), ["甲", "乙"])
+
+    def test_rename_trims_spaces(self):
+        self.add("甲")
+        self.assertEqual(self.rename("甲", "  新店  "), (True, ""))
+        self.assertEqual(self.stored(), ["新店"])
+
     def test_blocked_database_reports_errors_for_add_and_remove(self):
         def blocked(write=False): raise RuntimeError("fake restore pending")
         env = load_app_functions(["add_roulette_options", "remove_roulette_option"], db_connect=blocked,
                                  ROULETTE_MAX=50, ROULETTE_NAME_MAX=20)
         self.assertIn("fake restore pending", env["add_roulette_options"]("甲")[1])
         self.assertIn("fake restore pending", env["remove_roulette_option"]("甲")[1])
+        env = load_app_functions(["rename_roulette_option"], db_connect=blocked, ROULETTE_NAME_MAX=20)
+        self.assertIn("fake restore pending", env["rename_roulette_option"]("甲", "乙")[1])
 
     def test_edits_are_part_of_the_backup(self):
         self.add("甲\n乙")
@@ -339,6 +362,7 @@ def ui_env(buttons=(), spin=None, options=("甲", "乙", "丙"), record=None, sh
         adopt_spin_as_main=lambda winner: (calls.adopted.append(winner) or (True, "")),
         add_roulette_options=lambda text: ([v for v in text.splitlines() if v], ""),
         remove_roulette_option=lambda name: (True, ""),
+        rename_roulette_option=lambda old, new: (True, ""),
         save_and_sync=lambda: True, show_save_feedback=lambda *a: None)
     env["_calls"], env["_st"] = calls, st
     return env
@@ -505,6 +529,36 @@ class RouletteUiTests(unittest.TestCase):
         env["manage_roulette_dialog"]()
         env["_st"].error.assert_called_once_with("這些店家已經在名單裡了。")
         env["_st"].rerun.assert_not_called()
+
+    def test_edit_button_switches_that_row_to_edit_mode_and_keeps_the_dialog_open(self):
+        env = ui_env(buttons=("roulette_edit_1",))
+        env["manage_roulette_dialog"]()
+        st = env["_st"]
+        self.assertEqual(st.session_state["roulette_editing"], "乙")
+        self.assertTrue(st.session_state["reopen_roulette"])
+        st.rerun.assert_called_once()
+
+    def test_saving_an_edit_renames_and_leaves_edit_mode(self):
+        renamed = []
+        env = ui_env(buttons=("roulette_edit_ok_1",), session={"roulette_editing": "乙"})
+        env["rename_roulette_option"] = lambda old, new: (renamed.append((old, new)) or (True, ""))
+        env["_st"].text_input.return_value = "  新乙 "
+        env["manage_roulette_dialog"]()
+        self.assertEqual(renamed, [("乙", "  新乙 ")])
+        self.assertNotIn("roulette_editing", env["_st"].session_state)
+        self.assertTrue(env["_st"].session_state["reopen_roulette"])
+
+    def test_edit_error_stays_in_edit_mode(self):
+        env = ui_env(buttons=("roulette_edit_ok_1",), session={"roulette_editing": "乙"})
+        env["rename_roulette_option"] = lambda old, new: (False, "名單裡已經有這家店了。")
+        env["manage_roulette_dialog"]()
+        env["_st"].error.assert_called_once_with("名單裡已經有這家店了。")
+        self.assertEqual(env["_st"].session_state["roulette_editing"], "乙")
+
+    def test_cancel_leaves_edit_mode_without_renaming(self):
+        env = ui_env(buttons=("roulette_edit_no_1",), session={"roulette_editing": "乙"})
+        env["manage_roulette_dialog"]()
+        self.assertNotIn("roulette_editing", env["_st"].session_state)
 
     def test_removing_through_the_dialog(self):
         removed = []

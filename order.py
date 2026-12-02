@@ -769,6 +769,38 @@ def remove_roulette_option(name):
         if conn is not None: conn.close()
 
 
+def rename_roulette_option(old, new):
+    """Rename one shop in place (keeps its position). Returns (ok, error)."""
+    old, new = str(old), str(new).strip()
+    if not new:
+        return False, "請輸入店名。"
+    if len(new) > ROULETTE_NAME_MAX:
+        return False, f"店名最多 {ROULETTE_NAME_MAX} 個字。"
+    if new == old:
+        return False, "店名沒有變更。"
+    conn = None
+    try:
+        conn = db_connect(write=True)
+        names = [r[0] for r in conn.execute("SELECT option_value FROM order_options WHERE category='roulette'")]
+        if old not in names:
+            conn.rollback()
+            return False, "這家店已經不在名單裡了。"
+        if new in names:
+            conn.rollback()
+            return False, "名單裡已經有這家店了。"
+        conn.execute("UPDATE order_options SET option_value=? WHERE category='roulette' AND option_value=?",
+                     (new, old))
+        conn.commit()
+        return True, ""
+    except Exception as e:
+        if conn is not None:
+            try: conn.rollback()
+            except Exception: pass
+        return False, f"⚠️ 修改失敗：{e}"
+    finally:
+        if conn is not None: conn.close()
+
+
 def spin_date_key():
     return taiwan_now().strftime("%Y-%m-%d")
 
@@ -1466,7 +1498,7 @@ def spin_replay_dialog(spin):
 
 @st.dialog("⚙️ 拉霸名單設定", on_dismiss=_roulette_dismissed)
 def manage_roulette_dialog():
-    # 任何人都可以新增或移除；選項不直接顯示在主畫面，只在這個視窗裡看得到。
+    # 任何人都可以新增、修改或移除；選項不直接顯示在主畫面，只在這個視窗裡看得到。
     options = get_options("roulette")
     st.caption(f"目前 {len(options)} 家（最多 {ROULETTE_MAX} 家）。名單會自動備份到 GitHub，重開機不會消失。")
     add_key = f"roulette_add_text_{st.session_state.get('roulette_add_n', 0)}"
@@ -1484,10 +1516,35 @@ def manage_roulette_dialog():
             st.rerun()
     if options:
         st.markdown("**目前的名單**")
+        editing = st.session_state.get("roulette_editing")
         with st.container(height=min(70 + 44 * len(options), 330)):
             for index, name in enumerate(options):
-                c_name, c_del = st.columns([5, 1], vertical_alignment="center")
+                if name == editing:
+                    c_in, c_ok, c_no = st.columns([4, 1, 1], vertical_alignment="center")
+                    new_name = c_in.text_input("店名", value=name, key=f"roulette_edit_text_{index}",
+                                               label_visibility="collapsed", max_chars=ROULETTE_NAME_MAX)
+                    if c_ok.button("✔️", key=f"roulette_edit_ok_{index}", help="儲存", use_container_width=True):
+                        done, error = rename_roulette_option(name, new_name)
+                        if error:
+                            st.error(error)
+                        else:
+                            show_save_feedback("拉霸名單已更新", save_and_sync())
+                            st.toast(f"✏️ 已改成：{new_name.strip()}")
+                            st.session_state.pop("roulette_editing", None)
+                            st.session_state["reopen_roulette"] = True
+                            st.rerun()
+                    if c_no.button("✖️", key=f"roulette_edit_no_{index}", help="取消", use_container_width=True):
+                        st.session_state.pop("roulette_editing", None)
+                        st.session_state["reopen_roulette"] = True
+                        st.rerun()
+                    continue
+                c_name, c_edit, c_del = st.columns([4, 1, 1], vertical_alignment="center")
                 c_name.write(name)
+                if c_edit.button("✏️", key=f"roulette_edit_{index}", help=f"修改「{name}」",
+                                 use_container_width=True):
+                    st.session_state["roulette_editing"] = name
+                    st.session_state["reopen_roulette"] = True
+                    st.rerun()
                 if c_del.button("🗑️", key=f"roulette_del_{index}", help=f"移除「{name}」",
                                 use_container_width=True):
                     removed, error = remove_roulette_option(name)
@@ -1503,6 +1560,7 @@ def manage_roulette_dialog():
             st.code("\n".join(options), language=None)
             st.caption("右上角可一鍵複製；之後貼回上面的輸入框就能整批還原。")
     if st.button("✖️ 完成／關閉", key="close_roulette_settings", use_container_width=True):
+        st.session_state.pop("roulette_editing", None)
         st.session_state["reopen_roulette"] = False
         st.rerun()
 
