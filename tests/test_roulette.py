@@ -351,7 +351,9 @@ def ui_env(buttons=(), spin=None, options=("甲", "乙", "丙"), record=None, sh
     calls = SimpleNamespace(dialogs=[], adopted=[], waves=[])
     env = load_app_functions(
         ["show_roulette", "render_adopt_button", "roulette_dialog", "spin_replay_dialog",
-         "render_roulette_sidebar", "render_spin_banner", "manage_roulette_dialog", "_roulette_dismissed"],
+         "render_roulette_sidebar", "render_spin_banner", "manage_roulette_dialog", "_roulette_dismissed",
+         "_roulette_done", "roulette_add_cb", "roulette_edit_cb", "roulette_cancel_cb",
+         "roulette_save_cb", "roulette_delete_cb"],
         st=st, html=__import__("html"), ROULETTE_MIN=2, ROULETTE_MAX=50, ROULETTE_NAME_MAX=20,
         components=SimpleNamespace(html=lambda page, height=0: calls.waves.append((page, height))),
         roulette_html=lambda opts, idx: f"<slot:{idx}>",
@@ -503,70 +505,94 @@ class RouletteUiTests(unittest.TestCase):
         env["render_roulette_sidebar"]()
         self.assertEqual(opened, [True])
 
-    def test_settings_dialog_reopens_after_each_edit_until_closed(self):
-        env = ui_env(session={"reopen_roulette": True})
-        opened = []
-        env["manage_roulette_dialog"] = lambda: opened.append(True)
-        env["render_roulette_sidebar"]()
-        self.assertEqual(opened, [True])
-        self.assertNotIn("reopen_roulette", env["_st"].session_state)
-
-    def test_adding_through_the_dialog_saves_syncs_and_keeps_it_open(self):
-        added = []
-        env = ui_env(buttons=("roulette_add_btn",))
-        env["add_roulette_options"] = lambda text: (added.append(text) or (["甲", "乙"], ""))
-        env["_st"].text_area.return_value = "甲\n乙"
+    def test_dialog_actions_use_callbacks_so_nothing_closes_or_scrolls_away(self):
+        env = ui_env()
         env["manage_roulette_dialog"]()
         st = env["_st"]
-        self.assertEqual(added, ["甲\n乙"])
-        self.assertTrue(st.session_state["reopen_roulette"])
-        self.assertEqual(st.session_state["roulette_add_n"], 1)  # input box is cleared by key rotation
-        st.rerun.assert_called_once()
+        st.rerun.assert_not_called()
+        callbacks = {c.kwargs.get("key"): c.kwargs.get("on_click") for c in st.button.call_args_list}
+        self.assertIs(callbacks["roulette_add_btn"], env["roulette_add_cb"])
+        self.assertIs(callbacks["roulette_edit_1"], env["roulette_edit_cb"])
+        self.assertIs(callbacks["roulette_del_1"], env["roulette_delete_cb"])
+        self.assertEqual(st.button.call_args_list[[c.kwargs.get("key") for c in st.button.call_args_list]
+                                                   .index("roulette_edit_1")].kwargs["args"], ("乙",))
 
-    def test_add_errors_stay_in_the_dialog(self):
-        env = ui_env(buttons=("roulette_add_btn",))
-        env["add_roulette_options"] = lambda text: ([], "這些店家已經在名單裡了。")
+    def test_row_in_edit_mode_shows_input_save_and_cancel(self):
+        env = ui_env(session={"roulette_editing": "乙"})
         env["manage_roulette_dialog"]()
-        env["_st"].error.assert_called_once_with("這些店家已經在名單裡了。")
-        env["_st"].rerun.assert_not_called()
+        keys = [c.kwargs.get("key") for c in env["_st"].button.call_args_list]
+        self.assertIn("roulette_edit_ok_1", keys)
+        self.assertIn("roulette_edit_no_1", keys)
+        self.assertNotIn("roulette_edit_1", keys)  # that row swaps its pencil for save/cancel
+        self.assertIn("roulette_edit_0", keys)     # other rows are untouched
+        env["_st"].text_input.assert_called_once()
 
-    def test_edit_button_switches_that_row_to_edit_mode_and_keeps_the_dialog_open(self):
-        env = ui_env(buttons=("roulette_edit_1",))
-        env["manage_roulette_dialog"]()
-        st = env["_st"]
-        self.assertEqual(st.session_state["roulette_editing"], "乙")
-        self.assertTrue(st.session_state["reopen_roulette"])
-        st.rerun.assert_called_once()
-
-    def test_saving_an_edit_renames_and_leaves_edit_mode(self):
-        renamed = []
-        env = ui_env(buttons=("roulette_edit_ok_1",), session={"roulette_editing": "乙"})
-        env["rename_roulette_option"] = lambda old, new: (renamed.append((old, new)) or (True, ""))
-        env["_st"].text_input.return_value = "  新乙 "
-        env["manage_roulette_dialog"]()
-        self.assertEqual(renamed, [("乙", "  新乙 ")])
-        self.assertNotIn("roulette_editing", env["_st"].session_state)
-        self.assertTrue(env["_st"].session_state["reopen_roulette"])
-
-    def test_edit_error_stays_in_edit_mode(self):
-        env = ui_env(buttons=("roulette_edit_ok_1",), session={"roulette_editing": "乙"})
-        env["rename_roulette_option"] = lambda old, new: (False, "名單裡已經有這家店了。")
+    def test_dialog_shows_a_stored_error_once(self):
+        env = ui_env(session={"_roulette_msg": "名單裡已經有這家店了。"})
         env["manage_roulette_dialog"]()
         env["_st"].error.assert_called_once_with("名單裡已經有這家店了。")
-        self.assertEqual(env["_st"].session_state["roulette_editing"], "乙")
+        self.assertNotIn("_roulette_msg", env["_st"].session_state)
 
-    def test_cancel_leaves_edit_mode_without_renaming(self):
-        env = ui_env(buttons=("roulette_edit_no_1",), session={"roulette_editing": "乙"})
-        env["manage_roulette_dialog"]()
+    def test_add_callback_adds_clears_the_box_and_reports(self):
+        added = []
+        env = ui_env(session={"roulette_add_text_0": "甲\n乙"})
+        env["add_roulette_options"] = lambda text: (added.append(text) or (["甲", "乙"], ""))
+        env["roulette_add_cb"]()
+        st = env["_st"]
+        self.assertEqual(added, ["甲\n乙"])
+        self.assertEqual(st.session_state["roulette_add_n"], 1)
+        st.toast.assert_called_once_with("✅ 已新增 2 家")
+
+    def test_add_callback_error_is_kept_for_the_dialog(self):
+        env = ui_env(session={"roulette_add_text_0": "甲"})
+        env["add_roulette_options"] = lambda text: ([], "這些店家已經在名單裡了。")
+        env["roulette_add_cb"]()
+        self.assertEqual(env["_st"].session_state["_roulette_msg"], "這些店家已經在名單裡了。")
+        self.assertNotIn("roulette_add_n", env["_st"].session_state)
+
+    def test_edit_and_cancel_callbacks_toggle_edit_mode(self):
+        env = ui_env()
+        env["roulette_edit_cb"]("乙")
+        self.assertEqual(env["_st"].session_state["roulette_editing"], "乙")
+        env["roulette_cancel_cb"]()
         self.assertNotIn("roulette_editing", env["_st"].session_state)
 
-    def test_removing_through_the_dialog(self):
+    def test_save_callback_renames_and_leaves_edit_mode(self):
+        renamed = []
+        env = ui_env(session={"roulette_editing": "乙", "roulette_edit_text_1": "  新乙 "})
+        env["rename_roulette_option"] = lambda old, new: (renamed.append((old, new)) or (True, ""))
+        env["roulette_save_cb"]("乙", 1)
+        self.assertEqual(renamed, [("乙", "  新乙 ")])
+        self.assertNotIn("roulette_editing", env["_st"].session_state)
+        env["_st"].toast.assert_called_once_with("✏️ 已改成：新乙")
+
+    def test_save_callback_error_stays_in_edit_mode(self):
+        env = ui_env(session={"roulette_editing": "乙", "roulette_edit_text_1": "甲"})
+        env["rename_roulette_option"] = lambda old, new: (False, "名單裡已經有這家店了。")
+        env["roulette_save_cb"]("乙", 1)
+        self.assertEqual(env["_st"].session_state["roulette_editing"], "乙")
+        self.assertEqual(env["_st"].session_state["_roulette_msg"], "名單裡已經有這家店了。")
+
+    def test_delete_callback_removes_and_reports(self):
         removed = []
-        env = ui_env(buttons=("roulette_del_1",))
+        env = ui_env(session={"roulette_editing": "乙"})
         env["remove_roulette_option"] = lambda name: (removed.append(name) or (True, ""))
-        env["manage_roulette_dialog"]()
+        env["roulette_delete_cb"]("乙")
         self.assertEqual(removed, ["乙"])
-        self.assertTrue(env["_st"].session_state["reopen_roulette"])
+        self.assertNotIn("roulette_editing", env["_st"].session_state)
+        env["_st"].toast.assert_called_once_with("🗑️ 已移除：乙")
+
+    def test_delete_callback_error_is_kept_for_the_dialog(self):
+        env = ui_env()
+        env["remove_roulette_option"] = lambda name: (False, "這家店已經不在名單裡了。")
+        env["roulette_delete_cb"]("乙")
+        self.assertEqual(env["_st"].session_state["_roulette_msg"], "這家店已經不在名單裡了。")
+
+    def test_closing_the_dialog_leaves_edit_mode(self):
+        env = ui_env(buttons=("close_roulette_settings",), session={"roulette_editing": "乙"})
+        env["manage_roulette_dialog"]()
+        self.assertNotIn("roulette_editing", env["_st"].session_state)
+        env["_st"].rerun.assert_called_once()
 
     def test_options_are_not_shown_on_the_main_screen(self):
         env = ui_env()
